@@ -32614,6 +32614,45 @@ async function fetchGeckoTrending() {
     return { pools: geckoCache || [], included: [] };
   }
 }
+var raidenNewCache = null;
+var raidenNewExpiry = 0;
+async function fetchRaidenNewPairs() {
+  if (raidenNewCache && Date.now() < raidenNewExpiry) return raidenNewCache;
+  try {
+    const results = await Promise.allSettled([
+      raidenFetch("/pairs/trending?page=1&limit=100&resolution=24h&network=sui"),
+      raidenFetch("/pairs/trending?page=2&limit=100&resolution=24h&network=sui"),
+      raidenFetch("/pairs/trending?page=1&limit=100&resolution=6h&network=sui"),
+      raidenFetch("/pairs/trending?page=1&limit=100&resolution=1h&network=sui")
+    ]);
+    const allPairs = [];
+    const seenIds = /* @__PURE__ */ new Set();
+    for (const r of results) {
+      if (r.status !== "fulfilled") continue;
+      const data = r.value;
+      const arr = Array.isArray(data) ? data : Object.values(data).filter((v) => typeof v === "object" && v !== null);
+      for (const p of arr) {
+        const id = (p.poolId || p.pairId || "").toLowerCase();
+        if (id && !seenIds.has(id)) {
+          seenIds.add(id);
+          allPairs.push(p);
+        }
+      }
+    }
+    const sevenDaysAgo = Math.floor(Date.now() / 1e3) - 7 * 24 * 3600;
+    const newPairs = allPairs.filter((p) => {
+      const ts = p.timestamp;
+      if (!ts) return false;
+      const tsNum = typeof ts === "number" ? ts : Math.floor(new Date(ts).getTime() / 1e3);
+      return tsNum > sevenDaysAgo;
+    });
+    raidenNewCache = newPairs;
+    raidenNewExpiry = Date.now() + 3e4;
+    return newPairs;
+  } catch {
+    return raidenNewCache || [];
+  }
+}
 var geckoNewCache = null;
 var geckoNewIncluded = null;
 var geckoNewExpiry = 0;
@@ -32936,10 +32975,33 @@ router2.get("/tokens", async (req, res) => {
 router2.get("/new-pairs", async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit || "60"), 100);
-    const { pools, included } = await fetchGeckoNewPools();
-    const pairs = pools.map(
-      (p) => formatGeckoPair(p, included)
-    );
+    const [geckoResult, raidenRaw] = await Promise.allSettled([
+      fetchGeckoNewPools(),
+      fetchRaidenNewPairs()
+    ]);
+    const pairs = [];
+    const seenAddresses = /* @__PURE__ */ new Set();
+    if (geckoResult.status === "fulfilled") {
+      const { pools, included } = geckoResult.value;
+      for (const p of pools) {
+        const formatted = formatGeckoPair(p, included);
+        const addr = formatted.pairAddress.toLowerCase();
+        if (addr && !seenAddresses.has(addr)) {
+          seenAddresses.add(addr);
+          pairs.push(formatted);
+        }
+      }
+    }
+    if (raidenRaw.status === "fulfilled") {
+      for (const p of raidenRaw.value) {
+        const formatted = formatRaidenPair(p);
+        const addr = formatted.pairAddress.toLowerCase();
+        if (addr && !seenAddresses.has(addr)) {
+          seenAddresses.add(addr);
+          pairs.push(formatted);
+        }
+      }
+    }
     pairs.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
     res.json(pairs.slice(0, limit));
   } catch (err) {
